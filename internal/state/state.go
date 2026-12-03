@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -35,7 +36,12 @@ type State struct {
 	// QuotaDisconnectedPeriod is the legacy one-shot marker written by older
 	// builds; it is migrated into QuotaBlockedPeriod when the state is loaded.
 	QuotaDisconnectedPeriod string `json:"quota_disconnected_period,omitempty"`
-	UpdatedAt               int64  `json:"updated_at"`
+	// QuotaAutoconnectOff records that the quota cap disabled NetworkManager
+	// autoconnect on the cellular profile. It survives restarts so the
+	// connection dials again on its own once the cap is lifted (new period,
+	// raised quota, unblock) instead of staying offline until a manual click.
+	QuotaAutoconnectOff bool  `json:"quota_autoconnect_off,omitempty"`
+	UpdatedAt           int64 `json:"updated_at"`
 }
 
 // SMSForwardState remembers which received messages were already forwarded.
@@ -142,7 +148,10 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-// Load reads state from path. A missing file yields a fresh state.
+// Load reads state from path. A missing file yields a fresh state. A file that
+// cannot be parsed (typically truncated by a power cut, which is common on
+// these sticks) is moved aside and replaced with a fresh state: the daemon must
+// not refuse to start over data that is entirely reproducible.
 func Load(path string) (*State, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -153,7 +162,13 @@ func Load(path string) (*State, error) {
 	}
 	st := New()
 	if err := json.Unmarshal(data, st); err != nil {
-		return nil, fmt.Errorf("解析状态文件 %s 失败: %w", path, err)
+		backup := path + ".corrupt"
+		if rerr := os.Rename(path, backup); rerr != nil {
+			log.Printf("state: 状态文件 %s 损坏且无法移走（%v），使用全新状态继续", path, rerr)
+		} else {
+			log.Printf("state: 状态文件 %s 损坏，已备份为 %s，使用全新状态继续", path, backup)
+		}
+		return New(), nil
 	}
 	if st.Version == 0 {
 		st.Version = currentVersion
@@ -201,7 +216,25 @@ func Save(path string, st *State) error {
 		return err
 	}
 	tmp := fmt.Sprintf("%s.tmp-%d", path, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	// Sync before the rename: these sticks are often power-cycled without a
+	// clean shutdown, and a rename that lands before the data would leave a
+	// truncated file behind.
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {

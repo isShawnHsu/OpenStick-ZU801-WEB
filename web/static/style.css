@@ -528,6 +528,13 @@ td.row-actions button { margin-left: 4px; }
   animation: toast-in .18s ease-out;
 }
 .toast.bad { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); }
+.toast.warn { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); }
+
+/* A control "armed" by the first click of the two-step confirmation. */
+button.confirm-armed, .btn.confirm-armed {
+  border-color: color-mix(in srgb, var(--warn) 60%, var(--line));
+  color: var(--warn);
+}
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } }
 
 #modal { position: fixed; inset: 0; z-index: 50; display: none; }

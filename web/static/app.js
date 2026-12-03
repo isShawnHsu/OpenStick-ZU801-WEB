@@ -56,7 +56,8 @@ function toast(message, kind) {
   el.className = 'toast ' + (kind || '');
   el.textContent = message;
   box.appendChild(el);
-  setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, kind === 'bad' ? 6000 : 3500);
+  var hold = kind === 'bad' || kind === 'warn' ? 6000 : 3500;
+  setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, hold);
 }
 
 function openModal(title, body) {
@@ -360,7 +361,15 @@ async function loadPage(page, silent) {
     if (seq !== state.seq) return;
     var main = document.getElementById('main');
     if (main) {
+      // The whole card is rebuilt on every silent refresh; preserve the
+      // scroll position of log panes so reading long output is not reset
+      // every few seconds.
+      var scrollEls = main.querySelectorAll('pre.logs');
+      var scrollTops = [];
+      for (var si = 0; si < scrollEls.length; si++) scrollTops.push(scrollEls[si].scrollTop);
       main.innerHTML = html;
+      var freshEls = main.querySelectorAll('pre.logs');
+      for (var sj = 0; sj < scrollTops.length && sj < freshEls.length; sj++) freshEls[sj].scrollTop = scrollTops[sj];
       if (page === 'sms') initSmsForwardForms(main);
       if (page === 'bridge') initBridgeForm(main);
       if (page === 'vpn') initVPNForms(main);
@@ -375,6 +384,11 @@ async function loadPage(page, silent) {
       main2.innerHTML = pageHead(t('common.error'), '') +
         '<div class="note bad">' + esc(e.message || t('common.error')) + '</div>' +
         '<div class="btn-row"><button data-action="reload">' + esc(t('common.refresh')) + '</button></div>';
+    }
+    // A single transient failure must not kill the auto-refresh chain; keep
+    // polling so the page heals itself once the backend answers again.
+    if (page === 'dashboard' || page === 'network' || page === 'clients') {
+      schedule(page);
     }
   }
 }
@@ -418,7 +432,55 @@ async function act(btn, fn) {
   }
 }
 
-function confirmBox(message) { return window.confirm(message); }
+// Destructive actions confirm by clicking again instead of a native dialog:
+// the first click arms the control (toast + outline), a second click on the
+// same control within the window runs the action. Clicking anything else
+// simply re-arms the new control, so nothing can fire by accident.
+var confirmArm = { el: null, until: 0, timer: null };
+
+function confirmBox(el, message, kind) {
+  var now = Date.now();
+  if (confirmArm.el === el && now < confirmArm.until) {
+    confirmArm.until = 0;
+    if (confirmArm.timer) { clearTimeout(confirmArm.timer); confirmArm.timer = null; }
+    if (el && el.classList) el.classList.remove('confirm-armed');
+    return true;
+  }
+  if (confirmArm.el && confirmArm.el !== el && confirmArm.el.classList) {
+    confirmArm.el.classList.remove('confirm-armed');
+  }
+  if (confirmArm.timer) clearTimeout(confirmArm.timer);
+  confirmArm.el = el || null;
+  confirmArm.until = now + 6000;
+  if (el && el.classList) {
+    el.classList.add('confirm-armed');
+    confirmArm.timer = setTimeout(function () {
+      el.classList.remove('confirm-armed');
+      confirmArm.timer = null;
+    }, 6000);
+  }
+  toast(message + ' — ' + t('common.confirmAgain'), kind || 'warn');
+  return false;
+}
+
+// actTerminal wraps destructive one-shot actions (reboot / poweroff / factory
+// reset): once the request has gone through the button stays disabled, so the
+// window before the reload cannot produce a second identical submission.
+async function actTerminal(btn, fn) {
+  if (btn) { btn.disabled = true; btn.classList.add('busy'); }
+  var done = false;
+  try {
+    await fn();
+    done = true;
+  } catch (e) {
+    if (e.status !== 401) toast(e.message || t('common.error'), 'bad');
+  } finally {
+    if (btn && btn.isConnected && !done) {
+      btn.disabled = false;
+      btn.classList.remove('busy');
+    }
+  }
+}
 
 /* ---------------------------------------------------------------- actions */
 
@@ -491,9 +553,10 @@ async function handleAction(el) {
       return;
     case 'modem-reset':
       await act(el, async function () {
-        if (!confirmBox(t('cell.resetModem') + '?')) return;
+        if (!confirmBox(el, t('cell.resetModem') + '?')) return;
         await api('/api/modem/reset', { method: 'POST', body: {} });
         toast(t('common.saved'));
+        await refresh();
       });
       return;
     case 'apn-new':
@@ -518,7 +581,7 @@ async function handleAction(el) {
       return;
     case 'apn-delete':
       await act(el, async function () {
-        if (!confirmBox(t('common.delete') + '?')) return;
+        if (!confirmBox(el, t('common.delete') + '?')) return;
         await api('/api/modem/apn/' + encodeURIComponent(el.dataset.id), { method: 'DELETE' });
         if (state.editingAPN === el.dataset.id) state.editingAPN = null;
         await refresh();
@@ -673,7 +736,7 @@ async function handleAction(el) {
       return;
     case 'sms-delete':
       await act(el, async function () {
-        if (!confirmBox(t('sms.deleteConfirm'))) return;
+        if (!confirmBox(el, t('sms.deleteConfirm'))) return;
         await api('/api/sms/' + encodeURIComponent(el.dataset.id), { method: 'DELETE' });
         await refresh();
       });
@@ -686,7 +749,7 @@ async function handleAction(el) {
       return;
     case 'sms-delete-all':
       await act(el, async function () {
-        if (!confirmBox(t('sms.deleteAllConfirm'))) return;
+        if (!confirmBox(el, t('sms.deleteAllConfirm'))) return;
         await api('/api/sms?confirm=yes', { method: 'DELETE' });
         await refresh();
       });
@@ -714,7 +777,7 @@ async function handleAction(el) {
       return;
     case 'sms-forward-delete':
       await act(el, async function () {
-        if (!confirmBox(t('sms.forwardDeleteConfirm'))) return;
+        if (!confirmBox(el, t('sms.forwardDeleteConfirm'))) return;
         var fwd = state.cache.smsForward || {};
         var providers = (fwd.providers || []).slice();
         providers.splice(parseInt(el.dataset.index, 10), 1);
@@ -725,7 +788,7 @@ async function handleAction(el) {
       return;
     case 'client-block':
       await act(el, async function () {
-        if (!confirmBox(t('clients.blockConfirm'))) return;
+        if (!confirmBox(el, t('clients.blockConfirm'))) return;
         await api('/api/clients/block', { method: 'POST', body: { mac: el.dataset.mac } });
         await refresh();
       });
@@ -746,28 +809,28 @@ async function handleAction(el) {
       return;
     case 'clients-forget':
       await act(el, async function () {
-        if (!confirmBox(t('clients.forgetConfirm'))) return;
+        if (!confirmBox(el, t('clients.forgetConfirm'))) return;
         await api('/api/clients/forget', { method: 'POST', body: {} });
         await refresh();
       });
       return;
     case 'traffic-reset':
       await act(el, async function () {
-        if (!confirmBox(t('traffic.resetConfirm'))) return;
+        if (!confirmBox(el, t('traffic.resetConfirm'))) return;
         await api('/api/traffic/reset', { method: 'POST', body: {} });
         await refresh();
       });
       return;
     case 'traffic-lifetime':
       await act(el, async function () {
-        if (!confirmBox(t('traffic.lifetimeConfirm'))) return;
+        if (!confirmBox(el, t('traffic.lifetimeConfirm'), 'bad')) return;
         await api('/api/traffic/lifetime', { method: 'POST', body: {} });
         await refresh();
       });
       return;
     case 'quota-unblock':
       await act(el, async function () {
-        if (!confirmBox(t('traffic.unblockConfirm'))) return;
+        if (!confirmBox(el, t('traffic.unblockConfirm'))) return;
         await api('/api/traffic/unblock', { method: 'POST', body: {} });
         await refresh();
       });
@@ -788,23 +851,12 @@ async function handleAction(el) {
       return;
     case 'frpc-log-load':
       await act(el, async function () {
-        var form = document.querySelector('form[data-form="frpc-log"]');
-        var lines = '';
-        if (form) {
-          var d = formObject(form);
-          lines = parseInt(d.frpc_log_lines, 10) || '';
-          state.cache.frpcLogLines = lines || 200;
-          var typed = (d.frpc_log_path || '').trim();
-          var saved = state.cache.system ? (state.cache.system.frpc_log_path || '') : '';
-          if (typed !== saved) {
-            // Persist whatever is in the field so the log shown matches it.
-            await api('/api/system/frpc-log', { method: 'POST', body: { path: typed } });
-            state.cache.system = state.cache.system || {};
-            state.cache.system.frpc_log_path = typed;
-          }
-        }
-        await readFrpcLog(lines);
-        await refresh();
+        // Update the log card in place: a full refresh would rebuild the
+        // CodeMirror editor from the on-disk config and silently drop the
+        // operator's unsaved edits.
+        await readFrpcLog(state.cache.frpcLogLines || 200);
+        var pre = document.querySelector('#main pre.logs');
+        if (pre) pre.textContent = state.cache.frpcLog || t('system.frpcLogEmpty');
       });
       return;
     case 'frpc-config-load':
@@ -818,7 +870,7 @@ async function handleAction(el) {
       await act(el, async function () {
         var text = frpcEditorValue();
         if (!text.trim()) { toast(t('frpc.emptyConfig'), 'bad'); return; }
-        if (!confirmBox(t('frpc.saveConfirm'))) return;
+        if (!confirmBox(el, t('frpc.saveConfirm'))) return;
         toast(t('common.working'));
         await api('/api/frpc/config', { method: 'POST', body: { config: text } });
         toast(t('frpc.saved'));
@@ -827,18 +879,21 @@ async function handleAction(el) {
       return;
     case 'frpc-restart':
       await act(el, async function () {
-        if (!confirmBox(t('system.frpcRestartConfirm'))) return;
+        if (!confirmBox(el, t('system.frpcRestartConfirm'))) return;
+        // Keep unsaved edits across the refresh that follows the restart.
+        var pending = frpcEditorValue();
         await api('/api/system/frpc/restart', { method: 'POST', body: {} });
         toast(t('system.frpcRestarted'));
         // Reload the log so a client that fails to start explains itself right away.
         await readFrpcLog(state.cache.frpcLogLines || 200);
         await refresh();
+        restoreFrpcEditorValue(pending);
       });
       return;
     case 'vpn-control':
       await act(el, async function () {
         var act = el.dataset.act || 'restart';
-        if (act === 'stop' && !confirmBox(t('vpn.stopConfirm'))) return;
+        if (act === 'stop' && !confirmBox(el, t('vpn.stopConfirm'))) return;
         toast(t('common.working'));
         await api('/api/vpn/control', { method: 'POST', body: { action: act } });
         toast(t('vpn.controlDone'));
@@ -857,9 +912,6 @@ async function handleAction(el) {
         }
         if (res.status) state.cache.vpn = res.status;
         await refresh();
-        if (r.installed && r.installed.length) {
-          setToolOutput(r.message + '\n\n' + r.installed.join('\n'));
-        }
       });
       return;
     case 'vpn-test':
@@ -892,7 +944,7 @@ async function handleAction(el) {
       return;
     case 'vpn-delete':
       await act(el, async function () {
-        if (!confirmBox(t('vpn.deleteConfirm'))) return;
+        if (!confirmBox(el, t('vpn.deleteConfirm'))) return;
         await api('/api/vpn/node/delete', { method: 'POST', body: { id: el.dataset.id } });
         await refresh();
       });
@@ -985,7 +1037,7 @@ async function handleAction(el) {
       await act(el, async function () {
         var text = vpnRawValue().trim();
         if (!text) { toast(t('vpn.rawEmpty'), 'bad'); return; }
-        if (!confirmBox(t('vpn.rawConfirm'))) return;
+        if (!confirmBox(el, t('vpn.rawConfirm'))) return;
         toast(t('common.working'));
         await api('/api/vpn/raw', { method: 'POST', body: { config: text } });
         state.cache.vpnRaw = text;
@@ -1022,22 +1074,22 @@ async function handleAction(el) {
       });
       return;
     case 'system-reboot':
-      await act(el, async function () {
-        if (!confirmBox(t('system.rebootConfirm'))) return;
+      await actTerminal(el, async function () {
+        if (!confirmBox(el, t('system.rebootConfirm'), 'bad')) return;
         await api('/api/system/reboot', { method: 'POST', body: {} });
         toast(t('system.rebootOk'), 'bad');
       });
       return;
     case 'system-poweroff':
-      await act(el, async function () {
-        if (!confirmBox(t('system.poweroffConfirm'))) return;
+      await actTerminal(el, async function () {
+        if (!confirmBox(el, t('system.poweroffConfirm'), 'bad')) return;
         await api('/api/system/poweroff', { method: 'POST', body: {} });
         toast(t('system.poweroffOk'), 'bad');
       });
       return;
     case 'system-factory':
-      await act(el, async function () {
-        if (!confirmBox(t('system.resetConfirm'))) return;
+      await actTerminal(el, async function () {
+        if (!confirmBox(el, t('system.resetConfirm'), 'bad')) return;
         toast(t('common.working'));
         await api('/api/system/factory-reset', { method: 'POST', body: { keep_password: true } });
         toast(t('common.saved'));
@@ -1313,19 +1365,6 @@ async function handleSubmit(ev) {
           reset_day: parseInt(d.reset_day, 10) || 1,
           enforce_quota: !!d.enforce_quota
         } });
-        toast(t('common.saved'));
-        await refresh();
-      });
-      return;
-    }
-    if (kind === 'frpc-log') {
-      await act(btn, async function () {
-        toast(t('common.working'));
-        await api('/api/system/frpc-log', { method: 'POST', body: { path: d.frpc_log_path || '' } });
-        state.cache.system = state.cache.system || {};
-        state.cache.system.frpc_log_path = d.frpc_log_path || '';
-        state.cache.frpcLogLines = parseInt(d.frpc_log_lines, 10) || 200;
-        await readFrpcLog(d.frpc_log_lines);
         toast(t('common.saved'));
         await refresh();
       });

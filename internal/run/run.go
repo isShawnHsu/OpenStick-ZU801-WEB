@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Runner executes commands with a per-call timeout.
@@ -78,6 +79,9 @@ func (r *Runner) RunInput(ctx context.Context, timeout time.Duration, input, nam
 	if timeout <= 0 {
 		timeout = r.DefaultTimeout
 	}
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	start := time.Now()
@@ -118,7 +122,14 @@ func CommandError(name string, args []string, res Result) error {
 	}
 	msg = strings.TrimSpace(msg)
 	if len(msg) > 600 {
-		msg = msg[:600] + "..."
+		// Byte-slicing a multi-byte character would produce invalid UTF-8
+		// that the JSON encoder turns into replacement runes; back up to a
+		// character boundary before truncating.
+		cut := 600
+		for cut > 500 && !utf8.ValidString(msg[:cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "..."
 	}
 	cmdline := name
 	if len(args) > 0 {

@@ -954,6 +954,11 @@ func ParseIWDev(text string) []IWDev {
 		case strings.HasPrefix(trimmed, "Interface "):
 			flush()
 			cur = &IWDev{Name: strings.TrimSpace(strings.TrimPrefix(trimmed, "Interface ")), Phy: phy}
+		case strings.HasPrefix(trimmed, "Unnamed"), strings.HasPrefix(trimmed, "P2P-dev"):
+			// A non-netdev block (e.g. "Unnamed/non-netdev interface") carries
+			// its own "type P2P-device" line; without this the type would be
+			// attributed to the previous real interface.
+			flush()
 		case strings.HasPrefix(trimmed, "type ") && cur != nil:
 			cur.Type = strings.TrimSpace(strings.TrimPrefix(trimmed, "type "))
 		}

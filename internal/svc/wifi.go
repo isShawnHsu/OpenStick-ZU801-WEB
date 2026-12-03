@@ -483,7 +483,14 @@ func (m *Manager) StopWifi(ctx context.Context) error {
 		}
 		// Do not restore the normal AP here: stopStandaloneAP below would kill
 		// it right away. Tear the relay down and continue with the stop path.
-		if err := m.disableBridge(ctx, false); err != nil {
+		// Take the operation flag (restore=false cannot reuse DisableBridge)
+		// so a concurrent enable/switch cannot interleave with the teardown.
+		if !m.bridgeOp.CompareAndSwap(false, true) {
+			return errBridgeBusy
+		}
+		err := m.disableBridge(ctx, false)
+		m.bridgeOp.Store(false)
+		if err != nil {
 			return err
 		}
 	}

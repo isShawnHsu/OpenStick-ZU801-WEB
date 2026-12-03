@@ -158,6 +158,7 @@ func (m *Manager) enforceQuota(ctx context.Context, cfg *config.Config, period s
 		if blocked {
 			m.store.Update(func(s *state.State) { s.QuotaBlockedPeriod = "" })
 		}
+		m.releaseQuotaAutoconnect(ctx)
 		return
 	}
 
@@ -165,6 +166,10 @@ func (m *Manager) enforceQuota(ctx context.Context, cfg *config.Config, period s
 		if blocked {
 			m.clearQuotaBlock()
 			m.log.Printf("流量回到配额以内，已解除封顶")
+		} else {
+			// A new billing period can leave the block marker stale while
+			// autoconnect is still off from the capped period; release it.
+			m.releaseQuotaAutoconnect(ctx)
 		}
 		return
 	}
@@ -236,6 +241,9 @@ func (m *Manager) UnblockQuota() {
 		s.QuotaUnblockedPeriod = period
 	})
 	m.resetQuotaKick()
+	// The user lifted the cap on purpose: let the profile dial again on its
+	// own instead of staying offline until the next manual connect.
+	m.releaseQuotaAutoconnect(context.Background())
 }
 
 // clearQuotaBlock removes the block and any override, used when the quota is
@@ -246,24 +254,24 @@ func (m *Manager) clearQuotaBlock() {
 		s.QuotaUnblockedPeriod = ""
 	})
 	m.resetQuotaKick()
+	m.releaseQuotaAutoconnect(context.Background())
 }
 
 func (m *Manager) resetQuotaKick() {
 	m.trafficMu.Lock()
 	m.traffic.lastQuotaKick = time.Time{}
-	m.traffic.quotaAutoconnectOff = false
 	m.trafficMu.Unlock()
 }
 
-// keepQuotaAutoconnectOff disables NetworkManager autoconnect once per process
-// while the quota cap is active.
+// keepQuotaAutoconnectOff disables NetworkManager autoconnect once while the
+// quota cap is active, and records the takeover in the persisted state so the
+// release path can restore it even across a restart.
 func (m *Manager) keepQuotaAutoconnectOff(ctx context.Context) {
-	m.trafficMu.Lock()
-	done := m.traffic.quotaAutoconnectOff
-	m.traffic.quotaAutoconnectOff = true
-	m.trafficMu.Unlock()
-	if done || !m.Available("nmcli") {
+	if !m.Available("nmcli") {
 		return
+	}
+	if m.store.Snapshot().QuotaAutoconnectOff {
+		return // already disabled by us; nothing to do
 	}
 	name := m.Config().Modem.ConnectionName
 	if name == "" {
@@ -272,7 +280,33 @@ func (m *Manager) keepQuotaAutoconnectOff(ctx context.Context) {
 	if _, err := m.Run(ctx, 10*time.Second, "nmcli", "connection", "modify", name,
 		"connection.autoconnect", "no"); err != nil {
 		m.log.Printf("配额封顶：关闭 %s 自动重连失败: %v", name, err)
+		return
 	}
+	m.store.Update(func(s *state.State) { s.QuotaAutoconnectOff = true })
+}
+
+// releaseQuotaAutoconnect re-enables NetworkManager autoconnect once the quota
+// cap that turned it off is gone. Idempotent: the persisted flag tells whether
+// the daemon currently owns the "autoconnect off" state, so a stale release
+// cannot override a user's own setting.
+func (m *Manager) releaseQuotaAutoconnect(ctx context.Context) {
+	if !m.store.Snapshot().QuotaAutoconnectOff {
+		return
+	}
+	m.store.Update(func(s *state.State) { s.QuotaAutoconnectOff = false })
+	if !m.Available("nmcli") {
+		return
+	}
+	name := m.Config().Modem.ConnectionName
+	if name == "" {
+		name = modemNMConnection
+	}
+	if _, err := m.Run(ctx, 10*time.Second, "nmcli", "connection", "modify", name,
+		"connection.autoconnect", "yes"); err != nil {
+		m.log.Printf("解除配额封顶：恢复 %s 自动重连失败: %v", name, err)
+		return
+	}
+	m.log.Printf("配额封顶已解除，恢复 %s 自动重连", name)
 }
 
 // TrafficStats returns the current accounting view.
@@ -336,8 +370,9 @@ func (m *Manager) ResetTraffic() {
 	m.traffic.rxRate = 0
 	m.traffic.txRate = 0
 	m.traffic.lastQuotaKick = time.Time{}
-	m.traffic.quotaAutoconnectOff = false
 	m.trafficMu.Unlock()
+	// Counters are gone, so any cap tied to them is gone with them.
+	m.releaseQuotaAutoconnect(context.Background())
 }
 
 // ResetLifetime clears lifetime counters as well as the monthly history.
@@ -353,6 +388,7 @@ func (m *Manager) ResetLifetime() {
 	m.trafficMu.Lock()
 	m.traffic = trafficRuntime{}
 	m.trafficMu.Unlock()
+	m.releaseQuotaAutoconnect(context.Background())
 }
 
 // SetTrafficConfig persists accounting and quota settings.

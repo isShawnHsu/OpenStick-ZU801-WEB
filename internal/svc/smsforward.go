@@ -197,7 +197,6 @@ func (m *Manager) forwardPendingSMS(ctx context.Context) {
 		if !sent {
 			continue
 		}
-		snap.SMSForward.Sent[fp] = now
 		m.store.Update(func(s *state.State) {
 			if s.SMSForward.Sent == nil {
 				s.SMSForward.Sent = map[string]int64{}

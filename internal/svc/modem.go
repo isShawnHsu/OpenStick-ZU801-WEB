@@ -7,6 +7,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"msm8916d/internal/config"
@@ -413,6 +414,14 @@ func (m *Manager) cellularRadioOn(ctx context.Context, waitReady bool) error {
 		if idx == "" {
 			idx = "0"
 		}
+		// The configured index can be stale after the modem re-enumerated
+		// (thick reconnect cycles bump it); fall back to the first listed
+		// modem so the radio actually comes back after airplane mode.
+		if _, ierr := m.modemInfo(ctx, idx); ierr != nil {
+			if found, ferr := m.modemIndex(ctx); ferr == nil && found != "" {
+				idx = found
+			}
+		}
 		_, err := m.mmcli(ctx, 30*time.Second, "-m", idx, "--enable")
 		record(err, "mmcli")
 		if waitReady && succeeded > 0 {
@@ -521,7 +530,12 @@ func (m *Manager) ConnectAPN(ctx context.Context, profileID string) error {
 				return nil
 			}
 		}
-		if st := m.ModemStatus(ctx); st.Connected {
+		// ModemStatus fans out several subprocesses; bound every round by the
+		// remaining budget so the loop cannot overshoot its own deadline.
+		wctx, cancel := context.WithTimeout(ctx, time.Until(deadline))
+		st := m.ModemStatus(wctx)
+		cancel()
+		if st.Connected {
 			return nil
 		}
 		if !sleepCtx(ctx, 2*time.Second) {
@@ -952,8 +966,10 @@ func (m *Manager) SetSIMPin(ctx context.Context, kind, pin, puk string) error {
 	)
 	if err != nil && simNotReadyError(err) {
 		// 只有“剩余次数没变”才重试：这证明 PIN 根本没送到卡上，
-		// 重发一次不会额外消耗一次机会。
+		// 重发一次不会额外消耗一次机会。两个值都必须是真实读到的
+		// （>= 0），“两次都没读到”不能当作“没变”，否则可能多烧一次机会。
 		if after, ierr := m.modemInfo(ctx, idx); ierr == nil && before != nil &&
+			before.RetriesFor("sim-pin") >= 0 &&
 			before.RetriesFor("sim-pin") == after.RetriesFor("sim-pin") {
 			if werr := m.waitSIMReady(ctx, idx, simIdx, 8*time.Second); werr == nil {
 				err = run(
@@ -1077,7 +1093,7 @@ func (m *Manager) SMSUnavailable(ctx context.Context) (code, reason string) {
 	case !st.SIMPresent:
 		return "no_sim", "未检测到 SIM 卡，短信功能不可用"
 	case st.Info != nil && parse.IsPSOnlyUeMode(st.Info.UeMode):
-		return "ps_only", "当前模块/卡为纯数据（PS-only）模式：LTE 收短信需要 CS/SGS，收发均不可用"
+		return "ps_only", fmt.Sprintf("当前模块/卡为纯数据（PS-only）模式（ue-mode-operation: %s）：LTE 收短信需要 CS/SGS，收发均不可用", st.Info.UeMode)
 	}
 	return "", ""
 }
@@ -1106,26 +1122,65 @@ func (m *Manager) ListSMS(ctx context.Context) ([]SMS, error) {
 		return nil, err
 	}
 	snap := m.store.Snapshot()
-	var list []SMS
-	for _, p := range paths {
+	// Fetch every message body concurrently. Each smsInfo spawns its own
+	// mmcli process; doing this serially makes a page with a few dozen stored
+	// messages take tens of seconds (the forward loop lists them too, once
+	// per poll). ModemManager serializes the modem access itself, so a small
+	// worker pool is safe and bounds the process count.
+	type smsEntry struct {
+		id     string
+		info   *parse.SMSInfo
+		failed bool
+	}
+	entries := make([]smsEntry, len(paths))
+	for i, p := range paths {
 		id := pathIndex(p)
 		if id == "" {
+			entries[i].failed = true
 			continue
 		}
-		info, err := m.smsInfo(ctx, id)
-		if err != nil {
+		entries[i].id = id
+	}
+	const workers = 4
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				info, err := m.smsInfo(ctx, entries[i].id)
+				if err != nil {
+					entries[i].failed = true
+					continue
+				}
+				entries[i].info = info
+			}
+		}()
+	}
+	for i := range entries {
+		if entries[i].id != "" {
+			jobs <- i
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	var list []SMS
+	for i := range entries {
+		e := &entries[i]
+		if e.failed || e.info == nil {
 			continue
 		}
 		s := SMS{
-			ID:        id,
-			Number:    info.Number,
-			Text:      info.Text,
-			Timestamp: info.Timestamp,
-			State:     info.State,
-			Storage:   info.Storage,
-			Data:      info.Data,
+			ID:        e.id,
+			Number:    e.info.Number,
+			Text:      e.info.Text,
+			Timestamp: e.info.Timestamp,
+			State:     e.info.State,
+			Storage:   e.info.Storage,
+			Data:      e.info.Data,
 		}
-		s.Read = snap.SMSRead[id] > 0
+		s.Read = snap.SMSRead[e.id] > 0
 		list = append(list, s)
 	}
 	// Newest first when timestamps are parseable, otherwise keep modem order.

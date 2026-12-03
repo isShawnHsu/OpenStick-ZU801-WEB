@@ -32,7 +32,8 @@ type SystemInfo struct {
 	UptimeText  string `json:"uptime_text"`
 	FrpcLogPath string `json:"frpc_log_path"`
 	// FrpcActive reports whether the frpc unit is currently running.
-	FrpcActive bool `json:"frpc_active"`
+	FrpcActive    bool `json:"frpc_active"`
+	SessionHours int  `json:"session_hours"`
 }
 
 // SystemInfo collects a fresh snapshot with disk and build metadata.
@@ -47,6 +48,7 @@ func (m *Manager) SystemInfo(ctx context.Context) *SystemInfo {
 		UptimeText:  formatDuration(s.UptimeSec),
 		FrpcLogPath: m.Config().System.FrpcLogPath,
 		FrpcActive:  m.FrpcActive(ctx),
+		SessionHours: m.Config().SessionHours,
 	}
 	if res := m.runner.Run(ctx, 6*time.Second, "df", "-Pk", "/"); res.Err == nil {
 		if total, used, free, ok := sysinfo.ParseDF(res.Stdout); ok {
@@ -125,6 +127,15 @@ func (m *Manager) FactoryReset(ctx context.Context, keepPassword bool) error {
 	}
 	if m.BridgeActive() {
 		_ = m.DisableBridge(ctx)
+	}
+	// The state that drives the transparent proxy and the VPN intent is
+	// gone after the reset; leave the matching runtime artifacts behind
+	// would blackhole traffic until the next manual stop.
+	m.removeTransparentProxy(ctx)
+	if unit := cfg.VPN.ServiceName; unit != "" && m.unitActive(ctx, unit) {
+		if _, err := m.Run(ctx, 40*time.Second, "systemctl", "stop", unit); err != nil {
+			m.log.Printf("恢复出厂：停止 %s 失败: %v", unit, err)
+		}
 	}
 	next := config.Default()
 	if keepPassword {
@@ -489,6 +500,12 @@ func (m *Manager) SetLED(name, trigger string, brightness int) error {
 	if trigger != "" && !regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`).MatchString(trigger) {
 		return fmt.Errorf("触发器名称无效")
 	}
+	// Capture the current sysfs brightness so a call that only sets the
+	// trigger can persist a meaningful value instead of the -1 sentinel.
+	curBrightness := -1
+	if v, err := strconv.Atoi(strings.TrimSpace(sysinfo.ReadText(filepath.Join(dir, "brightness"), 32))); err == nil && v >= 0 {
+		curBrightness = v
+	}
 	if trigger != "" {
 		if err := os.WriteFile(filepath.Join(dir, "trigger"), []byte(trigger), 0o644); err != nil {
 			return fmt.Errorf("设置触发器失败: %w", err)
@@ -510,7 +527,27 @@ func (m *Manager) SetLED(name, trigger string, brightness int) error {
 		if c.LEDs == nil {
 			c.LEDs = map[string]config.LEDSetting{}
 		}
-		c.LEDs[name] = config.LEDSetting{Trigger: trigger, Brightness: brightness}
+		// Merge with what was persisted before: "-1" and "" mean "leave
+		// unchanged", and storing them verbatim would make the startup
+		// restore and the night-schedule recovery clamp the LED to black.
+		setting := config.LEDSetting{Trigger: trigger, Brightness: brightness}
+		prev := c.LEDs[name]
+		if setting.Trigger == "" {
+			setting.Trigger = prev.Trigger
+			if setting.Trigger == "" {
+				setting.Trigger = "none"
+			}
+		}
+		if setting.Brightness < 0 {
+			setting.Brightness = prev.Brightness
+			if setting.Brightness < 0 {
+				setting.Brightness = curBrightness
+			}
+			if setting.Brightness < 0 {
+				setting.Brightness = 0
+			}
+		}
+		c.LEDs[name] = setting
 		return nil
 	}); err != nil {
 		return err
@@ -745,6 +782,11 @@ func (m *Manager) setRealStatusLEDs(on bool) {
 			val = "1"
 		}
 		_ = os.WriteFile(fmt.Sprintf("/sys/class/gpio/gpio%d/value", n), []byte(val), 0o644)
+		if on {
+			// openstick-leds takes the pins back over; hand them to the
+			// kernel so the service is not fighting an exported gpioN.
+			_ = os.WriteFile("/sys/class/gpio/unexport", []byte(strconv.Itoa(n)), 0o644)
+		}
 	}
 }
 
@@ -758,10 +800,10 @@ func pinctrlBase() int {
 		if v, err := strconv.Atoi(sysinfo.ReadText(filepath.Join(chip, "base"), 32)); err == nil {
 			return v
 		}
-		name := filepath.Base(chip)
-		if v, err := strconv.Atoi(strings.TrimPrefix(name, "gpiochip")); err == nil {
-			return v
-		}
+		// The chip number is NOT the GPIO base (gpiochip896 is often base 0);
+		// guessing from the name would export unrelated pins, so treat a
+		// missing base file as "unknown" rather than inventing a value.
+		return 0
 	}
 	return 0
 }

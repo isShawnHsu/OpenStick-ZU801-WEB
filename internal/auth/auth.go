@@ -211,6 +211,19 @@ func (s *SessionStore) Cleanup() {
 	s.mu.Unlock()
 }
 
+// UpdateTTL changes the session lifetime at runtime. Sliding renewals and new
+// sessions pick the new value immediately, so the configured lifetime applies
+// without a restart. Existing sessions keep their absolute expiry until they
+// are renewed or expire.
+func (s *SessionStore) UpdateTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = 12 * time.Hour
+	}
+	s.mu.Lock()
+	s.ttl = ttl
+	s.mu.Unlock()
+}
+
 func randomToken(n int) (string, error) {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {

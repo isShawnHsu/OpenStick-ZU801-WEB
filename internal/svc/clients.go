@@ -218,11 +218,9 @@ func (m *Manager) BlockClient(ctx context.Context, mac string) error {
 	if !m.nftAvailable() {
 		return errNftRequired
 	}
-	already := false
 	m.store.Update(func(s *state.State) {
 		for _, v := range s.Blocked {
 			if v == mac {
-				already = true
 				return
 			}
 		}
@@ -232,22 +230,30 @@ func (m *Manager) BlockClient(ctx context.Context, mac string) error {
 		return err
 	}
 	m.kickClient(ctx, mac)
-	if already {
-		return nil
-	}
 	return nil
 }
 
-// UnblockClient removes a MAC from the filter set.
+// UnblockClient removes a MAC from the filter set. The store is updated first
+// and the whole set is re-synced, so a concurrent Block cannot leave the nft
+// table holding a MAC the operator already unblocked.
 func (m *Manager) UnblockClient(ctx context.Context, mac string) error {
 	mac, err := netutil.NormalizeMAC(mac)
 	if err != nil {
 		return err
 	}
-	if m.nftAvailable() {
-		if err := m.delBlockedElement(ctx, mac); err != nil {
-			return fmt.Errorf("解除拉黑失败: %w", err)
-		}
+	if !m.nftAvailable() {
+		// Still update the persisted list so the entry does not come back
+		// on the next rebuild.
+		m.store.Update(func(s *state.State) {
+			out := s.Blocked[:0]
+			for _, v := range s.Blocked {
+				if v != mac {
+					out = append(out, v)
+				}
+			}
+			s.Blocked = out
+		})
+		return nil
 	}
 	m.store.Update(func(s *state.State) {
 		out := s.Blocked[:0]
@@ -258,6 +264,9 @@ func (m *Manager) UnblockClient(ctx context.Context, mac string) error {
 		}
 		s.Blocked = out
 	})
+	if err := m.syncBlockedSet(ctx); err != nil {
+		return fmt.Errorf("解除拉黑失败: %w", err)
+	}
 	return nil
 }
 

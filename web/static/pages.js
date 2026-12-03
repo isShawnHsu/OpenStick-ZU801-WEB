@@ -571,8 +571,14 @@ function bridgeView(r) {
       if (portal.online) {
         portalResult = '<div class="status-line">' + pill(t('bridge.portalOnline'), 'ok') + '</div>';
       } else if (portal.portal_url) {
+        // Only http(s) targets become links: the upstream network is
+        // untrusted and a Location like "javascript:…" must never render as
+        // a clickable link in the admin page.
+        var safeURL = /^(https?:\/\/)/i.test(portal.portal_url) ? portal.portal_url : '';
         portalResult = '<div class="status-line">' + pill(t('bridge.portalDetected'), 'warn') + '</div>' +
-          '<p><a href="' + attr(portal.portal_url) + '" target="_blank" rel="noopener noreferrer">' + esc(portal.portal_url) + '</a></p>' +
+          (safeURL
+            ? '<p><a href="' + attr(safeURL) + '" target="_blank" rel="noopener noreferrer">' + esc(safeURL) + '</a></p>'
+            : '<p><code>' + esc(portal.portal_url) + '</code></p>') +
           '<p class="muted small">' + esc(t('bridge.portalHint')) + '</p>';
       } else {
         portalResult = '<div class="note bad">' + esc(portal.error || t('bridge.portalError')) + '</div>';
@@ -621,7 +627,7 @@ function bridgeView(r) {
       field(t('bridge.upstreamPassword'), '<input type="text" name="upstream_password" value="' + attr(c.upstream_password || '') + '">', '', 'bridge-wifi-only') +
       field(t('bridge.upstreamSecurity'), sel('upstream_security', c.upstream_security || 'wpa2', [['wpa2', t('wifi.wpa2')], ['open', t('wifi.open')], ['auto', 'Auto']]), '', 'bridge-wifi-only') +
       field(t('bridge.downstream'), '<input type="text" name="downstream_interface" value="' + attr(c.downstream_interface || 'usb0') + '" placeholder="usb0">', '', 'bridge-iface-field') +
-      field(t('bridge.routeMetric'), '<input type="number" name="route_metric" min="0" max="99999" value="' + attr(c.route_metric || 50) + '">', '', 'bridge-wifi-only') +
+      field(t('bridge.routeMetric'), '<input type="number" name="route_metric" min="1" max="99999" value="' + attr(c.route_metric || 50) + '">', '', 'bridge-wifi-only') +
       '</div>' +
       check('auto', c.auto, t('bridge.auto')) +
       '<p class="muted small">' + esc(t('bridge.autoNote')) + '</p>' +
@@ -1092,6 +1098,21 @@ function frpcEditorValue() {
   return ta ? ta.value : "";
 }
 
+// restoreFrpcEditorValue puts unsaved edits back after the page was rebuilt
+// from disk. "Load logs" and "restart service" must not silently drop what
+// the operator is typing in the CodeMirror editor.
+function restoreFrpcEditorValue(text) {
+  if (text === null || text === undefined || text === "") return;
+  if (state.cache.frpcEditor) {
+    if (state.cache.frpcEditor.getValue() !== text) {
+      state.cache.frpcEditor.setValue(text);
+    }
+    return;
+  }
+  var ta = document.querySelector('#main textarea[name="frpc_raw"]');
+  if (ta && ta.value !== text) ta.value = text;
+}
+
 function disposeFrpcEditor() {
   if (!state.cache.frpcEditor) return;
   try { state.cache.frpcEditor.toTextArea(); } catch (e) { /* ignore */ }
@@ -1183,7 +1204,7 @@ function systemView(sys, leds, ledControl) {
     card(t('system.account'), '<form data-form="account" class="stack">' +
       '<div class="form-grid">' +
       field(t('system.adminUser'), txt('user', state.session.user || 'admin')) +
-      field(t('system.sessionHours'), '<input type="number" name="hours" min="1" max="720" value="12">') +
+      field(t('system.sessionHours'), '<input type="number" name="hours" min="1" max="720" value="' + attr(sys.session_hours || 12) + '">') +
       '</div><button class="primary" type="submit">' + esc(t('common.save')) + '</button></form>') +
     card(t('system.logs'),
       '<div class="inline-form">' +

@@ -10,12 +10,18 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"msm8916d/internal/config"
 	"msm8916d/internal/run"
 	"msm8916d/internal/state"
 )
+
+// errBridgeBusy is returned when another bridge operation (enable, disable or
+// mode switch) is already in progress. Callers treat it as "come back later",
+// not as a failure to log loudly.
+var errBridgeBusy = errors.New("已有桥接操作正在进行，请稍候")
 
 const (
 	// bridgeHostapdConf is written by the AP-STA relay, independent of the
@@ -58,11 +64,32 @@ type Manager struct {
 	bridgeMu sync.Mutex
 	bridge   bridgeRuntime
 
+	// bridgeStateMu guards the runtime struct only, while bridgeMu serialises
+	// the long-running operations themselves. Snapshots for the dashboard
+	// poll take this lock for microseconds and never wait behind a
+	// minutes-long enable.
+	bridgeStateMu sync.RWMutex
+
+	// bridgeOp guards overlapping long-running bridge operations
+	// (enable/disable/mode switch). Ticks that would queue a second
+	// operation behind the first return errBridgeBusy instead of blocking.
+	bridgeOp atomic.Bool
+
+	// blockedSetMu serializes nftables MAC-filter mutations so a rebuild
+	// cannot interleave with single-element add/delete calls.
+	blockedSetMu sync.Mutex
+
 	// flightMu serialises cellular radio power changes.
 	flightMu sync.Mutex
 
 	trafficMu sync.Mutex
 	traffic   trafficRuntime
+
+	// vpnIntentMu serialises the boot-time resume against operator
+	// start/stop requests: the resume path reads the recorded intent and
+	// acts on the unit, so a user clicking "start" in the first seconds
+	// must never race a resume that still believes the old intent.
+	vpnIntentMu sync.Mutex
 
 	// geoMu guards the background geo file sync progress.
 	geoMu  sync.Mutex
@@ -131,9 +158,6 @@ type trafficRuntime struct {
 	// lastQuotaKick throttles re-disconnecting a capped connection so a caller
 	// that keeps dialing cannot turn the quota block into a busy loop.
 	lastQuotaKick time.Time
-	// quotaAutoconnectOff records that NetworkManager autoconnect was disabled
-	// because the quota is exhausted; it is cleared when the cap is lifted.
-	quotaAutoconnectOff bool
 }
 
 // New creates a Manager. The store may be nil, in which case a memory-only
@@ -333,11 +357,18 @@ func (m *Manager) trafficLoop(ctx context.Context) {
 				m.removeTransparentProxy(ctx)
 				m.log.Printf("VPN 已不在运行，已移除透明代理重定向")
 			}
-			if time.Since(m.traffic.lastSave) >= 60*time.Second {
+			// lastSave lives in the traffic runtime, which handlers such as
+			// ResetLifetime replace wholesale under trafficMu.
+			m.trafficMu.Lock()
+			due := time.Since(m.traffic.lastSave) >= 60*time.Second
+			m.trafficMu.Unlock()
+			if due {
 				if err := m.store.Save(); err != nil {
 					m.log.Printf("保存状态文件失败: %v", err)
 				}
+				m.trafficMu.Lock()
 				m.traffic.lastSave = time.Now()
+				m.trafficMu.Unlock()
 			}
 		}
 	}
@@ -387,7 +418,9 @@ func PIDRunning(path string) bool {
 	return err == nil
 }
 
-// KillPIDFile terminates the process referenced by a pidfile.
+// KillPIDFile terminates the process referenced by a pidfile: SIGTERM first
+// and SIGKILL if it refuses to exit. The pidfile is only removed once the
+// process is gone, so the "still running" checks after a stop can trust it.
 func KillPIDFile(ctx context.Context, r *run.Runner, path string) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -398,5 +431,17 @@ func KillPIDFile(ctx context.Context, r *run.Runner, path string) {
 		return
 	}
 	_, _ = r.Output(ctx, 5*time.Second, "kill", pid)
+	for i := 0; i < 15; i++ {
+		if _, serr := os.Stat("/proc/" + pid); serr != nil {
+			_ = os.Remove(path)
+			return
+		}
+		if !sleepCtx(ctx, 200*time.Millisecond) {
+			break
+		}
+	}
+	// Still alive after ~3 seconds: escalate so the caller's verification
+	// cannot pass while a wedged hostapd still owns the radio.
+	_, _ = r.Output(ctx, 5*time.Second, "kill", "-9", pid)
 	_ = os.Remove(path)
 }

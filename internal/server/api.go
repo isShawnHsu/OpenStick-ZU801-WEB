@@ -95,7 +95,10 @@ func (s *Server) apiModemConnect(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.m.ConnectAPN(r.Context(), body.Profile); err != nil {
+	// The dial is a minutes-long chain of mmcli commands; it must survive
+	// the browser hanging up mid-request, or the modem would be left half
+	// connected with no one waiting for it.
+	if err := s.m.ConnectAPN(context.WithoutCancel(r.Context()), body.Profile); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -133,7 +136,7 @@ func (s *Server) apiAPNSave(w http.ResponseWriter, r *http.Request) {
 	// failure is reported separately so the UI can tell the user that the
 	// profile itself was saved successfully.
 	if body.Activate {
-		if err := s.m.ConnectAPN(r.Context(), id); err != nil {
+		if err := s.m.ConnectAPN(context.WithoutCancel(r.Context()), id); err != nil {
 			resp["connect_error"] = err.Error()
 		} else {
 			resp["connected"] = true
@@ -549,10 +552,13 @@ func (s *Server) apiBridgeSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A running bridge is restarted so the saved settings take effect at once.
+	// The switch is a minutes-long chain of commands; it must survive the
+	// browser hanging up mid-request, or the teardown would land halfway and
+	// leave the device with neither hotspot nor bridge.
 	applied := false
 	applyErr := ""
 	if s.m.BridgeActive() {
-		if err := s.m.RestartBridge(r.Context()); err != nil {
+		if err := s.m.RestartBridge(context.WithoutCancel(r.Context())); err != nil {
 			applyErr = err.Error()
 		} else {
 			applied = true
@@ -572,7 +578,9 @@ func (s *Server) apiBridgeEnable(w http.ResponseWriter, r *http.Request) {
 	}
 	s.m.AllowBridgeRetry()
 	s.m.ResumeAutoBridge()
-	if err := s.m.EnableBridge(r.Context()); err != nil {
+	// Same reasoning as apiBridgeSave: the switch must survive a client
+	// hang-up so it can always run its rollback path.
+	if err := s.m.EnableBridge(context.WithoutCancel(r.Context())); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -592,6 +600,10 @@ func (s *Server) apiBridgeDisable(w http.ResponseWriter, r *http.Request) {
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
+	// The operator explicitly turned sharing off: pause the automatic state
+	// machine first, otherwise the 30 second tick re-enables the bridge right
+	// after (Auto is on by default) and the click only buys a short pause.
+	s.m.SuppressAutoBridge()
 	time.Sleep(1200 * time.Millisecond)
 	if err := s.m.DisableBridge(context.WithoutCancel(r.Context())); err != nil {
 		// The response has already been sent; the manager logs the details.
@@ -880,7 +892,7 @@ func (s *Server) apiVPNDeleteNode(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.m.DeleteVPNNode(body.ID); err != nil {
+	if err := s.m.DeleteVPNNode(r.Context(), body.ID); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1172,6 +1184,10 @@ func (s *Server) apiSessionHours(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Keep the live session store in sync; otherwise the new value only
+	// applies after a restart while the operator believes it is active.
+	ttl := time.Duration(s.m.Config().SessionHours) * time.Hour
+	s.sessions.UpdateTTL(ttl)
 	ok(w, map[string]int{"hours": s.m.Config().SessionHours})
 }
 

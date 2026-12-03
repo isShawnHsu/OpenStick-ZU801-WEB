@@ -65,43 +65,30 @@ func (m *Manager) applyAPNAT(ctx context.Context, apIface, wanIface string) erro
 	return m.nftApply(ctx, nftBridgeTable, script)
 }
 
-// syncBlockedSet rebuilds the MAC filter set used by nftables.
+// syncBlockedSet rebuilds the MAC filter set used by nftables. All known
+// members are part of the initial script, so the table never exists in an
+// "empty set" state mid-rebuild and one nft invocation does the whole job.
 func (m *Manager) syncBlockedSet(ctx context.Context) error {
 	if !m.nftAvailable() {
 		return nil
 	}
 	blocked := m.store.Blocked()
-	script := fmt.Sprintf(`table inet %s {
-  set blocked { type ether_addr; }
-  chain forward {
-    type filter hook forward priority filter + 5; policy accept;
-    ether saddr @blocked drop;
-  }
-}
-`, nftFilterTable)
-	if err := m.nftApply(ctx, nftFilterTable, script); err != nil {
-		return err
-	}
-	for _, mac := range blocked {
-		if err := m.addBlockedElement(ctx, mac); err != nil {
-			return err
+	var b strings.Builder
+	b.WriteString("table inet ")
+	b.WriteString(nftFilterTable)
+	b.WriteString(" {\n  set blocked { type ether_addr;\n")
+	if len(blocked) > 0 {
+		b.WriteString("    elements = { ")
+		for i, mac := range blocked {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(mac)
 		}
+		b.WriteString(" }\n")
 	}
-	return nil
-}
-
-func (m *Manager) addBlockedElement(ctx context.Context, mac string) error {
-	_, err := m.Run(ctx, 5*time.Second, "nft", "add", "element", "inet", nftFilterTable, "blocked", "{", mac, "}")
-	if err != nil && !strings.Contains(err.Error(), "File exists") {
-		return err
-	}
-	return nil
-}
-
-func (m *Manager) delBlockedElement(ctx context.Context, mac string) error {
-	_, err := m.Run(ctx, 5*time.Second, "nft", "delete", "element", "inet", nftFilterTable, "blocked", "{", mac, "}")
-	if err != nil && !strings.Contains(err.Error(), "No such file") && !strings.Contains(err.Error(), "does not exist") {
-		return err
-	}
-	return nil
+	b.WriteString("  }\n  chain forward {\n    type filter hook forward priority filter + 5; policy accept;\n    ether saddr @blocked drop;\n  }\n}\n")
+	m.blockedSetMu.Lock()
+	defer m.blockedSetMu.Unlock()
+	return m.nftApply(ctx, nftFilterTable, b.String())
 }

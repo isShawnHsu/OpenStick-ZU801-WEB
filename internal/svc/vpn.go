@@ -208,11 +208,20 @@ func (m *Manager) AdoptVPNNode(ctx context.Context) (*VPNNodeView, error) {
 	m.store.Update(func(s *state.State) {
 		for _, n := range s.VPN.Nodes {
 			if strings.EqualFold(n.Address, node.Address) && n.Port == node.Port &&
-				strings.EqualFold(n.Protocol, node.Protocol) {
+				strings.EqualFold(n.Protocol, node.Protocol) &&
+				// Same endpoint with a different credential is a different
+				// node (saveVPNNode dedups on all four fields); activating
+				// the old one here would leave the new one unused.
+				strings.EqualFold(n.UUID, node.UUID) {
 				s.VPN.ActiveID = n.ID
 				view.ID = n.ID
 				return
 			}
+		}
+		// Nothing matched exactly: the adopted node is a fresh entry, make it
+		// the active one so "adopted" actually means "in use".
+		if view.ID != "" {
+			s.VPN.ActiveID = view.ID
 		}
 	})
 	view.Active = true
@@ -276,6 +285,24 @@ func normalizeVPNNode(n *state.VPNNode) error {
 	}
 	if n.Protocol == "vless" {
 		n.Security = nonEmpty(strings.TrimSpace(n.Security), "none")
+	}
+	// A wrong cipher makes v2ray refuse to start at all, and the generated
+	// config bypasses the "v2ray test" validation that protects pasted ones.
+	if n.Protocol == "vmess" && strings.TrimSpace(n.Security) != "" {
+		switch sec := strings.ToLower(strings.TrimSpace(n.Security)); sec {
+		case "auto", "none", "aes-128-gcm", "chacha20-poly1305":
+			n.Security = sec
+		default:
+			return fmt.Errorf("VMess 加密只能是 auto / aes-128-gcm / chacha20-poly1305 / none")
+		}
+	}
+	if n.Protocol == "ss" && strings.TrimSpace(n.Security) != "" {
+		switch sec := strings.ToLower(strings.TrimSpace(n.Security)); sec {
+		case "aes-256-gcm", "aes-128-gcm", "chacha20-poly1305", "chacha20-ietf-poly1305", "none", "plain":
+			n.Security = sec
+		default:
+			return fmt.Errorf("Shadowsocks 加密方式不支持（常用 aes-256-gcm / aes-128-gcm / chacha20-poly1305）")
+		}
 	}
 	return nil
 }
@@ -350,9 +377,12 @@ func (m *Manager) UpdateVPNNode(ctx context.Context, id string, n state.VPNNode)
 	return nil
 }
 
-// DeleteVPNNode removes a node and clears the selection if it was active.
-func (m *Manager) DeleteVPNNode(id string) error {
+// DeleteVPNNode removes a node. Deleting the active one moves the selection to
+// the first remaining node and, while the service is running, regenerates the
+// config so the page and the live outbound stay in sync.
+func (m *Manager) DeleteVPNNode(ctx context.Context, id string) error {
 	found := false
+	wasActive := false
 	m.store.Update(func(s *state.State) {
 		out := s.VPN.Nodes[:0]
 		for _, n := range s.VPN.Nodes {
@@ -364,6 +394,7 @@ func (m *Manager) DeleteVPNNode(id string) error {
 		}
 		s.VPN.Nodes = out
 		if s.VPN.ActiveID == id {
+			wasActive = true
 			s.VPN.ActiveID = ""
 			if len(s.VPN.Nodes) > 0 {
 				s.VPN.ActiveID = s.VPN.Nodes[0].ID
@@ -372,6 +403,9 @@ func (m *Manager) DeleteVPNNode(id string) error {
 	})
 	if !found {
 		return fmt.Errorf("节点不存在")
+	}
+	if wasActive && len(m.VPNNodes()) > 0 && m.unitActive(ctx, m.Config().VPN.ServiceName) {
+		return m.ApplyVPN(ctx)
 	}
 	return nil
 }
@@ -440,6 +474,11 @@ func (m *Manager) ControlVPN(ctx context.Context, action string) error {
 	default:
 		return fmt.Errorf("无效的操作: %s", action)
 	}
+	// Hold the intent lock for the whole operation (including the recorded
+	// intent update at the end) so the boot-time resume cannot read the old
+	// intent and undo this request mid-flight.
+	m.vpnIntentMu.Lock()
+	defer m.vpnIntentMu.Unlock()
 	if action != "stop" {
 		if _, err := os.Stat(cfg.Binary); err != nil {
 			return fmt.Errorf("未找到 v2ray 程序（%s），请先安装", cfg.Binary)
@@ -504,6 +543,11 @@ func (m *Manager) resumeVPN(ctx context.Context) {
 	if !m.slept(8 * time.Second) {
 		return
 	}
+	// Serialize against ControlVPN: an operator clicking start in the first
+	// seconds after boot must not have their unit stopped by a resume that
+	// read the stale pre-click intent.
+	m.vpnIntentMu.Lock()
+	defer m.vpnIntentMu.Unlock()
 	snap := m.store.Snapshot()
 	if !snap.VPN.RunningKnown {
 		// First run after the upgrade: adopt whatever the unit is doing now so
@@ -1290,6 +1334,17 @@ func (m *Manager) VPNCertFix(ctx context.Context) (*VPNCertResult, error) {
 		return nil, fmt.Errorf("连接 %s 获取证书失败: %w", addr, err)
 	}
 	cert := leaf
+	// Walk the AIA URLs and collect the missing intermediate certificates.
+	// Nothing is installed yet: a fetched certificate is only trusted after
+	// the completed chain verifies against roots already in the local trust
+	// store. Installing anything earlier would let a malicious server turn
+	// itself into a trust anchor by pointing the AIA at its own "CA".
+	roots, err := loadTrustPool()
+	if err != nil {
+		return nil, fmt.Errorf("读取系统信任库失败: %w", err)
+	}
+	var fetched []*x509.Certificate
+	seen := map[string]bool{}
 	for depth := 0; depth < 4 && cert != nil; depth++ {
 		if len(cert.IssuingCertificateURL) == 0 {
 			break
@@ -1303,15 +1358,19 @@ func (m *Manager) VPNCertFix(ctx context.Context) (*VPNCertResult, error) {
 			if c.Subject.String() != cert.Issuer.String() {
 				continue
 			}
+			// The AIA URL can point anywhere; only accept a certificate
+			// that actually signed the current one.
+			if err := cert.CheckSignatureFrom(c); err != nil {
+				continue
+			}
 			if trustedCertDigests()[certDigest(raw)] {
-				issuer = c // 信任库里已有，继续往上走
+				issuer = c // 信任库里已有，链已锚定，继续往上走
 				break
 			}
-			name, ierr := installTrustedCertificate(c, raw)
-			if ierr != nil {
-				return nil, ierr
+			if !seen[certDigest(raw)] {
+				seen[certDigest(raw)] = true
+				fetched = append(fetched, c)
 			}
-			res.Installed = append(res.Installed, name)
 			issuer = c
 			break
 		}
@@ -1324,9 +1383,44 @@ func (m *Manager) VPNCertFix(ctx context.Context) (*VPNCertResult, error) {
 		cert = issuer
 	}
 
-	if len(res.Installed) == 0 {
+	if len(fetched) == 0 {
 		res.Message = "没能从服务器下载到缺失的中间证书（AIA），需要在服务器上配置 fullchain.pem"
 		return res, fmt.Errorf("%s", res.Message)
+	}
+
+	// Verify the completed chain against the roots that already exist. Only
+	// the certificates on a chain anchored in the local trust store get
+	// installed; a self-serving "CA" cannot pass this step.
+	inter := x509.NewCertPool()
+	for _, c := range fetched {
+		inter.AddCert(c)
+	}
+	chains, verr := leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, DNSName: sni})
+	if verr != nil || len(chains) == 0 {
+		res.Message = "AIA 证书无法构成受信任的完整链（未安装任何证书），需要在服务器上配置 fullchain.pem"
+		if verr != nil {
+			return res, fmt.Errorf("%s: %w", res.Message, verr)
+		}
+		return res, fmt.Errorf("%s", res.Message)
+	}
+	onChain := map[string]bool{}
+	for _, c := range chains[0][1:] { // skip the leaf
+		onChain[certDigest(c.Raw)] = true
+	}
+	for _, c := range fetched {
+		if !onChain[certDigest(c.Raw)] {
+			continue
+		}
+		name, ierr := installTrustedCertificate(c, c.Raw)
+		if ierr != nil {
+			return nil, ierr
+		}
+		res.Installed = append(res.Installed, name)
+	}
+	if len(res.Installed) == 0 {
+		res.Message = "证书链已锚定到系统信任库，无需安装缺失证书"
+		res.Verified = true
+		return res, nil
 	}
 	if _, err := m.Run(ctx, 60*time.Second, "update-ca-certificates"); err != nil {
 		res.Message = fmt.Sprintf("已安装 %d 张证书，但刷新信任库失败", len(res.Installed))
@@ -1604,6 +1698,13 @@ func ensureTransparentConfig(doc map[string]any, cfg config.VPNConfig) bool {
 	for _, in := range inbounds {
 		if mm, ok := in.(map[string]any); ok && strings.EqualFold(strOf(mm["protocol"]), "dokodemo-door") {
 			hasDoko = true
+			// The iptables redirect targets cfg.TransparentPort; a pasted
+			// config that listens on a different port would blackhole every
+			// redirected connection.
+			if intOf(mm["port"]) != port {
+				mm["port"] = port
+				changed = true
+			}
 			break
 		}
 	}
@@ -1677,6 +1778,11 @@ func v2rayOutbound(n state.VPNNode) (map[string]any, error) {
 			}
 			if sn, _ := tlsSettings["serverName"]; sn != nil {
 				reality["serverName"] = sn
+			} else if n.Address != "" {
+				// Xray requires serverName for REALITY and links without an
+				// sni parameter are common; without a fallback the generated
+				// config is silently invalid and the unit never starts.
+				reality["serverName"] = n.Address
 			}
 			stream["realitySettings"] = reality
 		default:
@@ -1820,6 +1926,12 @@ func parseVMessLink(link string) (state.VPNNode, error) {
 		Path string `json:"path"`
 		TLS  string `json:"tls"`
 		SNI  string `json:"sni"`
+		// v2rayN exports REALITY nodes with tls:"reality" plus these fields;
+		// dropping them would generate a plain-TLS config against a REALITY
+		// server, which fails silently.
+		Pbk string `json:"pbk"`
+		Sid string `json:"sid"`
+		Spx string `json:"spx"`
 	}
 	if err := json.Unmarshal(data, &v); err != nil {
 		return state.VPNNode{}, fmt.Errorf("vmess 链接内容解析失败: %w", err)
@@ -1832,18 +1944,21 @@ func parseVMessLink(link string) (state.VPNNode, error) {
 		return state.VPNNode{}, fmt.Errorf("vmess 链接缺少 id")
 	}
 	node := state.VPNNode{
-		Name:     strings.TrimSpace(v.PS),
-		Protocol: "vmess",
-		Address:  strings.TrimSpace(v.Add),
-		Port:     port,
-		UUID:     v.ID,
-		AlterID:  anyToInt(v.Aid),
-		Security: nonEmpty(v.Scy, "auto"),
-		Network:  nonEmpty(strings.ToLower(v.Net), "tcp"),
-		Host:     strings.TrimSpace(v.Host),
-		Path:     strings.TrimSpace(v.Path),
-		TLS:      strings.EqualFold(v.TLS, "tls") || strings.EqualFold(v.TLS, "reality"),
-		SNI:      strings.TrimSpace(v.SNI),
+		Name:             strings.TrimSpace(v.PS),
+		Protocol:         "vmess",
+		Address:          strings.TrimSpace(v.Add),
+		Port:             port,
+		UUID:             v.ID,
+		AlterID:          anyToInt(v.Aid),
+		Security:         nonEmpty(v.Scy, "auto"),
+		Network:          nonEmpty(strings.ToLower(v.Net), "tcp"),
+		Host:             strings.TrimSpace(v.Host),
+		Path:             strings.TrimSpace(v.Path),
+		TLS:              strings.EqualFold(v.TLS, "tls") || strings.EqualFold(v.TLS, "reality"),
+		SNI:              strings.TrimSpace(v.SNI),
+		RealityPublicKey: strings.TrimSpace(v.Pbk),
+		RealityShortID:   strings.TrimSpace(v.Sid),
+		RealitySpiderX:   strings.TrimSpace(v.Spx),
 	}
 	return node, nil
 }

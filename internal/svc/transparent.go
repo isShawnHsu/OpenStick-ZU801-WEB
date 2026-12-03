@@ -138,7 +138,10 @@ func (m *Manager) applyTransparentProxy(ctx context.Context) error {
 			return fmt.Errorf("添加绕过网段失败: %w", err)
 		}
 	}
-	m.ipt(ctx, "nat", "-A", tproxyPreChain, "-p", "tcp", "-m", "multiport", "--dports", proxyPorts, "-j", "RETURN")
+	if err := m.ipt(ctx, "nat", "-A", tproxyPreChain, "-p", "tcp", "-m", "multiport", "--dports", proxyPorts, "-j", "RETURN"); err != nil {
+		m.removeTransparentProxy(ctx)
+		return fmt.Errorf("添加代理端口绕过失败: %w", err)
+	}
 	if err := m.ipt(ctx, "nat", "-A", tproxyPreChain, "-p", "tcp", "-j", "REDIRECT", "--to-ports", target); err != nil {
 		m.removeTransparentProxy(ctx)
 		return fmt.Errorf("添加重定向规则失败: %w", err)
@@ -148,12 +151,24 @@ func (m *Manager) applyTransparentProxy(ctx context.Context) error {
 		return fmt.Errorf("挂载 PREROUTING 失败: %w", err)
 	}
 
-	// The device itself: skip v2ray's own sockets (mark 255).
-	m.ipt(ctx, "nat", "-A", tproxyOutChain, "-m", "mark", "--mark", strconv.Itoa(transparentMark), "-j", "RETURN")
-	for _, net := range tproxyBypass {
-		m.ipt(ctx, "nat", "-A", tproxyOutChain, "-d", net, "-j", "RETURN")
+	// The device itself: skip v2ray's own sockets (mark 255). This rule is
+	// the only thing preventing v2ray's own outbound from being redirected
+	// back into itself; a silently missing rule would loop the machine's
+	// traffic, so a failure must abort the whole setup.
+	if err := m.ipt(ctx, "nat", "-A", tproxyOutChain, "-m", "mark", "--mark", strconv.Itoa(transparentMark), "-j", "RETURN"); err != nil {
+		m.removeTransparentProxy(ctx)
+		return fmt.Errorf("添加 v2ray 出站绕过规则失败: %w", err)
 	}
-	m.ipt(ctx, "nat", "-A", tproxyOutChain, "-p", "tcp", "-m", "multiport", "--dports", proxyPorts, "-j", "RETURN")
+	for _, net := range tproxyBypass {
+		if err := m.ipt(ctx, "nat", "-A", tproxyOutChain, "-d", net, "-j", "RETURN"); err != nil {
+			m.removeTransparentProxy(ctx)
+			return fmt.Errorf("添加绕过网段失败: %w", err)
+		}
+	}
+	if err := m.ipt(ctx, "nat", "-A", tproxyOutChain, "-p", "tcp", "-m", "multiport", "--dports", proxyPorts, "-j", "RETURN"); err != nil {
+		m.removeTransparentProxy(ctx)
+		return fmt.Errorf("添加代理端口绕过失败: %w", err)
+	}
 	if err := m.ipt(ctx, "nat", "-A", tproxyOutChain, "-p", "tcp", "-j", "REDIRECT", "--to-ports", target); err != nil {
 		m.removeTransparentProxy(ctx)
 		return fmt.Errorf("添加本机重定向规则失败: %w", err)
@@ -171,7 +186,10 @@ func (m *Manager) applyTransparentProxy(ctx context.Context) error {
 		m.removeTransparentProxy(ctx)
 		return fmt.Errorf("创建 QUIC 链失败: %w", err)
 	}
-	m.ipt(ctx, "filter", "-A", tproxyQuicChain, "-p", "udp", "--dport", "443", "-j", "REJECT", "--reject-with", "icmp-port-unreachable")
+	if err := m.ipt(ctx, "filter", "-A", tproxyQuicChain, "-p", "udp", "--dport", "443", "-j", "REJECT", "--reject-with", "icmp-port-unreachable"); err != nil {
+		m.removeTransparentProxy(ctx)
+		return fmt.Errorf("添加 QUIC 拒绝规则失败: %w", err)
+	}
 	if err := m.ipt(ctx, "filter", "-I", "FORWARD", "1", "-j", tproxyQuicChain); err != nil {
 		m.removeTransparentProxy(ctx)
 		return fmt.Errorf("挂载 QUIC 规则失败: %w", err)
@@ -180,20 +198,35 @@ func (m *Manager) applyTransparentProxy(ctx context.Context) error {
 		m.removeTransparentProxy(ctx)
 		return fmt.Errorf("创建本机 QUIC 链失败: %w", err)
 	}
-	m.ipt(ctx, "filter", "-A", tproxyQOutChain, "-m", "mark", "--mark", strconv.Itoa(transparentMark), "-j", "RETURN")
-	m.ipt(ctx, "filter", "-A", tproxyQOutChain, "-p", "udp", "--dport", "443", "-j", "REJECT", "--reject-with", "icmp-port-unreachable")
+	if err := m.ipt(ctx, "filter", "-A", tproxyQOutChain, "-m", "mark", "--mark", strconv.Itoa(transparentMark), "-j", "RETURN"); err != nil {
+		m.removeTransparentProxy(ctx)
+		return fmt.Errorf("添加 v2ray 出站绕过规则失败: %w", err)
+	}
+	if err := m.ipt(ctx, "filter", "-A", tproxyQOutChain, "-p", "udp", "--dport", "443", "-j", "REJECT", "--reject-with", "icmp-port-unreachable"); err != nil {
+		m.removeTransparentProxy(ctx)
+		return fmt.Errorf("添加本机 QUIC 拒绝规则失败: %w", err)
+	}
 	if err := m.ipt(ctx, "filter", "-I", "OUTPUT", "1", "-j", tproxyQOutChain); err != nil {
 		m.removeTransparentProxy(ctx)
 		return fmt.Errorf("挂载本机 QUIC 规则失败: %w", err)
 	}
 
-	// The dokodemo port only accepts connections that were redirected.
+	// The dokodemo port only accepts connections that were redirected. If the
+	// ACCEPT lands but the DROP does not, the port is open to the LAN; if the
+	// DROP lands without the ACCEPT, every redirected connection dies. Either
+	// half alone is worse than no rule set, so both are checked.
 	if err := m.ipt(ctx, "filter", "-N", tproxyInChain); err != nil {
 		m.removeTransparentProxy(ctx)
 		return fmt.Errorf("创建端口保护链失败: %w", err)
 	}
-	m.ipt(ctx, "filter", "-A", tproxyInChain, "-p", "tcp", "--dport", target, "-m", "conntrack", "--ctstate", "DNAT", "-j", "ACCEPT")
-	m.ipt(ctx, "filter", "-A", tproxyInChain, "-p", "tcp", "--dport", target, "-j", "DROP")
+	if err := m.ipt(ctx, "filter", "-A", tproxyInChain, "-p", "tcp", "--dport", target, "-m", "conntrack", "--ctstate", "DNAT", "-j", "ACCEPT"); err != nil {
+		m.removeTransparentProxy(ctx)
+		return fmt.Errorf("添加端口放行规则失败: %w", err)
+	}
+	if err := m.ipt(ctx, "filter", "-A", tproxyInChain, "-p", "tcp", "--dport", target, "-j", "DROP"); err != nil {
+		m.removeTransparentProxy(ctx)
+		return fmt.Errorf("添加端口丢弃规则失败: %w", err)
+	}
 	if err := m.ipt(ctx, "filter", "-I", "INPUT", "1", "-j", tproxyInChain); err != nil {
 		m.removeTransparentProxy(ctx)
 		return fmt.Errorf("挂载端口保护失败: %w", err)

@@ -2,6 +2,7 @@ package svc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -45,27 +46,43 @@ type BridgeStatus struct {
 
 // RestartBridge tears the running bridge down and brings it back with the
 // current configuration, so a saved change takes effect without a reboot.
-// When the new configuration fails, the previously working mode is restored so
-// a bad save cannot leave the device without internet.
+// When the new configuration fails, the previously working configuration and
+// mode are restored so a bad save cannot leave the device without internet.
 func (m *Manager) RestartBridge(ctx context.Context) error {
+	if !m.bridgeOp.CompareAndSwap(false, true) {
+		return errBridgeBusy
+	}
+	defer m.bridgeOp.Store(false)
+
+	prevBridge := m.ConfigClone().Wifi.Bridge
 	prevMode := ""
-	if m.BridgeActive() {
+	prevActive := m.BridgeActive()
+	if prevActive {
 		prevMode = m.BridgeSnapshot().Mode
 		if err := m.disableBridge(ctx, false); err != nil {
 			return err
 		}
 	}
-	err := m.EnableBridge(ctx)
+	err := m.enableBridge(ctx)
 	if err == nil {
 		return nil
 	}
 	// A failed switch to USB→WiFi must bring the hotspot back, otherwise the
-	// phone has no network to manage the device with. EnableBridge already
+	// phone has no network to manage the device with. enableBridge already
 	// restored the normal AP on its error path, so just stop here.
 	if m.Config().Wifi.Bridge.Mode == "usb_ap" && prevMode != "usb_ap" {
 		m.log.Printf("USB 转 WiFi 启用失败，已恢复普通热点方便手机管理")
 		return err
 	}
+	if !prevActive {
+		return err
+	}
+	// Re-enable with the PREVIOUS configuration; retrying the settings that
+	// just failed would only waste another few minutes and fail again.
+	_ = m.Update(func(c *config.Config) error {
+		c.Wifi.Bridge = prevBridge
+		return nil
+	})
 	switch prevMode {
 	case "usb":
 		m.log.Printf("新配置生效失败，恢复原来的 WiFi 转 USB 共享")
@@ -83,14 +100,38 @@ func (m *Manager) RestartBridge(ctx context.Context) error {
 		if rerr != nil {
 			m.log.Printf("恢复 USB 转 WiFi 共享失败: %v", rerr)
 		}
+	default:
+		m.log.Printf("新配置生效失败，恢复原来的无线中继")
+		m.bridgeMu.Lock()
+		rerr := m.enableBridgeLocked(ctx)
+		m.bridgeMu.Unlock()
+		if rerr != nil {
+			m.log.Printf("恢复无线中继失败: %v", rerr)
+		}
 	}
 	return err
 }
 
-// BridgeSnapshot returns a copy of the relay runtime state.
+// BridgeSnapshot returns a copy of the relay runtime state. It takes the
+// state lock only, so a dashboard poll never waits behind a minutes-long
+// enable or teardown holding the operation lock.
 func (m *Manager) BridgeSnapshot() bridgeRuntime {
-	m.bridgeMu.Lock()
-	defer m.bridgeMu.Unlock()
+	m.bridgeStateMu.RLock()
+	defer m.bridgeStateMu.RUnlock()
+	return m.bridge
+}
+
+// mutBridge mutates the relay runtime state under the state lock.
+func (m *Manager) mutBridge(fn func(*bridgeRuntime)) {
+	m.bridgeStateMu.Lock()
+	defer m.bridgeStateMu.Unlock()
+	fn(&m.bridge)
+}
+
+// bridgeState returns a copy of the relay runtime state under the read lock.
+func (m *Manager) bridgeState() bridgeRuntime {
+	m.bridgeStateMu.RLock()
+	defer m.bridgeStateMu.RUnlock()
 	return m.bridge
 }
 
@@ -226,6 +267,15 @@ const bridgeAutoRetryDelay = 5 * time.Minute
 // EnableBridge starts the RaspAP-style AP-STA relay. On failure the previous
 // access point is restored so the device does not disappear from the LAN.
 func (m *Manager) EnableBridge(ctx context.Context) error {
+	if !m.bridgeOp.CompareAndSwap(false, true) {
+		return errBridgeBusy
+	}
+	defer m.bridgeOp.Store(false)
+	return m.enableBridge(ctx)
+}
+
+// enableBridge runs the actual enable while the caller holds bridgeOp.
+func (m *Manager) enableBridge(ctx context.Context) error {
 	m.bridgeMu.Lock()
 	var err error
 	switch mode := m.Config().Wifi.Bridge.Mode; mode {
@@ -239,9 +289,7 @@ func (m *Manager) EnableBridge(ctx context.Context) error {
 	cfg := m.Config().Clone()
 	m.bridgeMu.Unlock()
 	if err != nil {
-		m.bridgeMu.Lock()
-		m.bridge.LastError = err.Error()
-		m.bridgeMu.Unlock()
+		m.mutBridge(func(b *bridgeRuntime) { b.LastError = err.Error() })
 		m.log.Printf("桥接启用失败: %v，正在恢复原热点", err)
 		if rerr := m.restoreNormalAP(ctx, cfg); rerr != nil {
 			m.log.Printf("恢复原热点失败: %v", rerr)
@@ -305,7 +353,7 @@ func (m *Manager) enableUSBBridgeLocked(ctx context.Context) error {
 			cfg = m.Config()
 		}
 	}
-	if m.bridge.Active {
+	if m.bridgeState().Active {
 		m.teardownBridgeLocked(ctx, cfg)
 	}
 	m.stopStandaloneAP(ctx)
@@ -342,14 +390,16 @@ func (m *Manager) enableUSBBridgeLocked(ctx context.Context) error {
 		return err
 	}
 
-	m.bridge = bridgeRuntime{
-		Active:        true,
-		Mode:          "usb",
-		APInterface:   downstream,
-		UpstreamIface: upstream,
-		UpstreamSSID:  cfg.Wifi.Bridge.UpstreamSSID,
-		StartedAt:     time.Now(),
-	}
+	m.mutBridge(func(b *bridgeRuntime) {
+		*b = bridgeRuntime{
+			Active:        true,
+			Mode:          "usb",
+			APInterface:   downstream,
+			UpstreamIface: upstream,
+			UpstreamSSID:  cfg.Wifi.Bridge.UpstreamSSID,
+			StartedAt:     time.Now(),
+		}
+	})
 	if err := m.Update(func(c *config.Config) error {
 		c.Wifi.Bridge.Enabled = true
 		return nil
@@ -401,7 +451,7 @@ func (m *Manager) enableUSBUpstreamAPLocked(ctx context.Context) error {
 		cfg = m.Config()
 	}
 
-	if m.bridge.Active {
+	if m.bridgeState().Active {
 		m.teardownBridgeLocked(ctx, cfg)
 	}
 	m.stopStandaloneAP(ctx)
@@ -503,15 +553,17 @@ func (m *Manager) enableUSBUpstreamAPLocked(ctx context.Context) error {
 		return fmt.Errorf("hostapd 启动失败，已恢复原来的 USB 网络")
 	}
 
-	m.bridge = bridgeRuntime{
-		Active:        true,
-		Mode:          "usb_ap",
-		APInterface:   apIface,
-		UpstreamIface: usb,
-		UpstreamSSID:  "USB 共享",
-		Channel:       channel,
-		StartedAt:     time.Now(),
-	}
+	m.mutBridge(func(b *bridgeRuntime) {
+		*b = bridgeRuntime{
+			Active:        true,
+			Mode:          "usb_ap",
+			APInterface:   apIface,
+			UpstreamIface: usb,
+			UpstreamSSID:  "USB 共享",
+			Channel:       channel,
+			StartedAt:     time.Now(),
+		}
+	})
 	if err := m.Update(func(c *config.Config) error {
 		c.Wifi.Bridge.Enabled = true
 		return nil
@@ -577,8 +629,11 @@ func (m *Manager) removeUSBDHCP(ctx context.Context) {
 }
 
 // vpnDialOK reports whether a TCP connection to addr succeeds within timeout.
+// The socket carries the transparent-proxy mark so the probe measures the raw
+// uplink: with the transparent proxy active, an unmarked dial would be
+// redirected into the tunnel and report the tunnel's health instead.
 func vpnDialOK(ctx context.Context, addr string, timeout time.Duration) bool {
-	d := &net.Dialer{Timeout: timeout}
+	d := &net.Dialer{Timeout: timeout, Control: controlMark}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return false
@@ -643,11 +698,13 @@ func (m *Manager) enableBridgeLocked(ctx context.Context) error {
 	}
 
 	// Re-applying: tear the running relay down first.
-	if m.bridge.Active {
+	if m.bridgeState().Active {
 		m.teardownBridgeLocked(ctx, cfg)
 	}
-	m.bridge.APInterface = apIface
-	m.bridge.UpstreamIface = upstream
+	m.mutBridge(func(b *bridgeRuntime) {
+		b.APInterface = apIface
+		b.UpstreamIface = upstream
+	})
 
 	m.stopStandaloneAP(ctx)
 	if prev := cfg.Wifi.Bridge.PreviousAPConnection; prev != "" {
@@ -725,15 +782,17 @@ func (m *Manager) enableBridgeLocked(ctx context.Context) error {
 		return fmt.Errorf("hostapd 启动失败，桥接已回滚")
 	}
 
-	m.bridge = bridgeRuntime{
-		Active:        true,
-		Mode:          "ap_sta",
-		APInterface:   apIface,
-		UpstreamIface: upstream,
-		UpstreamSSID:  cfg.Wifi.Bridge.UpstreamSSID,
-		Channel:       channel,
-		StartedAt:     time.Now(),
-	}
+	m.mutBridge(func(b *bridgeRuntime) {
+		*b = bridgeRuntime{
+			Active:        true,
+			Mode:          "ap_sta",
+			APInterface:   apIface,
+			UpstreamIface: upstream,
+			UpstreamSSID:  cfg.Wifi.Bridge.UpstreamSSID,
+			Channel:       channel,
+			StartedAt:     time.Now(),
+		}
+	})
 	if err := m.Update(func(c *config.Config) error {
 		c.Wifi.Bridge.Enabled = true
 		c.Wifi.Bridge.APInterface = apIface
@@ -967,6 +1026,10 @@ func (m *Manager) bridgeAPRunning(ctx context.Context) bool {
 
 // DisableBridge stops the relay and restores the previous access point.
 func (m *Manager) DisableBridge(ctx context.Context) error {
+	if !m.bridgeOp.CompareAndSwap(false, true) {
+		return errBridgeBusy
+	}
+	defer m.bridgeOp.Store(false)
 	return m.disableBridge(ctx, true)
 }
 
@@ -976,6 +1039,10 @@ func (m *Manager) DisableBridge(ctx context.Context) error {
 func (m *Manager) disableBridge(ctx context.Context, restore bool) error {
 	m.bridgeMu.Lock()
 	cfg := m.Config().Clone()
+	// Invalidate the runtime flag before touching any service: the watchdog
+	// and the status endpoints must not see an "active" bridge while hostapd
+	// is being torn down, or the watchdog would restart it mid-teardown.
+	m.mutBridge(func(b *bridgeRuntime) { b.Active = false })
 	m.teardownBridgeLocked(ctx, cfg)
 	_ = m.Update(func(c *config.Config) error {
 		c.Wifi.Bridge.Enabled = false
@@ -997,7 +1064,7 @@ func (m *Manager) disableBridge(ctx context.Context, restore bool) error {
 
 // teardownBridgeLocked must be called with bridgeMu held.
 func (m *Manager) teardownBridgeLocked(ctx context.Context, cfg *config.Config) {
-	br := m.bridge
+	br := m.bridgeState()
 	usbMode := br.Mode == "usb" || (br.Mode == "" && cfg.Wifi.Bridge.Mode == "usb")
 	usbAP := br.Mode == "usb_ap" || (br.Mode == "" && cfg.Wifi.Bridge.Mode == "usb_ap")
 	m.stopBridgeServices(ctx)
@@ -1010,7 +1077,7 @@ func (m *Manager) teardownBridgeLocked(ctx context.Context, cfg *config.Config) 
 	if usbMode {
 		// usb0 is the LAN side in USB sharing mode; never flush its address.
 		m.removeUSBDHCP(ctx)
-		m.bridge = bridgeRuntime{LastError: br.LastError}
+		m.mutBridge(func(b *bridgeRuntime) { *b = bridgeRuntime{LastError: br.LastError} })
 		return
 	}
 	if usbAP {
@@ -1025,7 +1092,7 @@ func (m *Manager) teardownBridgeLocked(ctx context.Context, cfg *config.Config) 
 			_, _ = m.Run(ctx, 8*time.Second, "nmcli", "device", "set", apIface, "managed", "yes")
 		}
 		m.restoreUSBProfile(ctx, cfg)
-		m.bridge = bridgeRuntime{LastError: br.LastError}
+		m.mutBridge(func(b *bridgeRuntime) { *b = bridgeRuntime{LastError: br.LastError} })
 		return
 	}
 	apIface := br.APInterface
@@ -1040,7 +1107,7 @@ func (m *Manager) teardownBridgeLocked(ctx context.Context, cfg *config.Config) 
 		_, _ = m.Run(ctx, 5*time.Second, "iw", "dev", "uap0", "del")
 		_, _ = m.Run(ctx, 5*time.Second, "ip", "link", "delete", "uap0")
 	}
-	m.bridge = bridgeRuntime{LastError: br.LastError}
+	m.mutBridge(func(b *bridgeRuntime) { *b = bridgeRuntime{LastError: br.LastError} })
 }
 
 func (m *Manager) restoreNormalAP(ctx context.Context, cfg *config.Config) error {
@@ -1113,10 +1180,17 @@ func (m *Manager) resumeBridge(ctx context.Context) {
 // autoStep enables the relay while cellular data is off and always stops it
 // when cellular data becomes active. A failed automatic start backs off for
 // bridgeAutoRetryDelay instead of retrying on every tick.
+//
+// autoMu only guards the flags: the actual bridge operations run outside the
+// lock so a running enable/disable never blocks Suppress/Resume or the
+// watchdog tick. Overlap is prevented by the bridgeOp busy flag instead.
 func (m *Manager) autoStep(ctx context.Context) {
 	m.autoMu.Lock()
-	defer m.autoMu.Unlock()
 	cfg := m.Config()
+	suppressed := m.autoSuppressed
+	retryAfter := m.bridgeRetryAfter
+	m.autoMu.Unlock()
+
 	dataActive := m.CellularDataActive(ctx)
 	active := m.BridgeActive()
 
@@ -1124,7 +1198,7 @@ func (m *Manager) autoStep(ctx context.Context) {
 	if dataActive {
 		if active {
 			m.log.Printf("检测到蜂窝数据已启用，自动停用 WiFi 桥接")
-			if err := m.DisableBridge(ctx); err != nil {
+			if err := m.DisableBridge(ctx); err != nil && !errors.Is(err, errBridgeBusy) {
 				m.log.Printf("自动停用桥接失败: %v", err)
 			}
 		}
@@ -1133,7 +1207,7 @@ func (m *Manager) autoStep(ctx context.Context) {
 
 	// The operator explicitly stopped the hotspot; do not re-enable the
 	// bridge until the AP is started again (restart/save/start bridge).
-	if m.autoSuppressed {
+	if suppressed {
 		return
 	}
 
@@ -1143,15 +1217,21 @@ func (m *Manager) autoStep(ctx context.Context) {
 	if strings.TrimSpace(cfg.Wifi.Bridge.UpstreamSSID) == "" {
 		return
 	}
-	if !active {
-		if time.Now().Before(m.bridgeRetryAfter) {
-			return
+	if active {
+		return
+	}
+	if time.Now().Before(retryAfter) {
+		return
+	}
+	m.log.Printf("蜂窝数据未启用，自动启用 WiFi 桥接")
+	if err := m.EnableBridge(ctx); err != nil {
+		if errors.Is(err, errBridgeBusy) {
+			return // a manual/resume operation owns the bridge right now
 		}
-		m.log.Printf("蜂窝数据未启用，自动启用 WiFi 桥接")
-		if err := m.EnableBridge(ctx); err != nil {
-			m.log.Printf("自动启用桥接失败: %v，%s 后重试", err, bridgeAutoRetryDelay)
-			m.bridgeRetryAfter = time.Now().Add(bridgeAutoRetryDelay)
-		}
+		m.log.Printf("自动启用桥接失败: %v，%s 后重试", err, bridgeAutoRetryDelay)
+		m.autoMu.Lock()
+		m.bridgeRetryAfter = time.Now().Add(bridgeAutoRetryDelay)
+		m.autoMu.Unlock()
 	}
 }
 
@@ -1180,8 +1260,11 @@ func (m *Manager) ResumeAutoBridge() {
 }
 
 func (m *Manager) watchdogStep(ctx context.Context) {
-	m.autoMu.Lock()
-	defer m.autoMu.Unlock()
+	// An enable/disable/mode-switch owns the interfaces right now; repairing
+	// anything underneath it would fight the operation in progress.
+	if m.bridgeOp.Load() {
+		return
+	}
 	cfg := m.Config()
 	br := m.BridgeSnapshot()
 	if !br.Active {
@@ -1189,34 +1272,41 @@ func (m *Manager) watchdogStep(ctx context.Context) {
 	}
 	if br.Mode != "usb" {
 		if !m.bridgeAPRunning(ctx) {
+			// Re-check under the same lock the teardown invalidates, so a
+			// disable that started between the snapshot and now is caught.
+			if m.bridgeOp.Load() || !m.BridgeSnapshot().Active {
+				return
+			}
 			m.log.Printf("检测到桥接 AP 已退出，尝试重启")
 			if err := m.startBridgeAP(ctx); err != nil {
-				m.bridgeMu.Lock()
-				m.bridge.LastError = err.Error()
-				m.bridgeMu.Unlock()
+				m.mutBridge(func(b *bridgeRuntime) { b.LastError = err.Error() })
 			}
 		}
 	} else if br.APInterface != "" && m.ifaceIPv4(ctx, br.APInterface) == "" {
-		m.log.Printf("USB 下游接口 %s 没有地址，尝试重新连接", br.APInterface)
-		_, _ = m.Run(ctx, 30*time.Second, "nmcli", "device", "connect", br.APInterface)
+		if !m.bridgeOp.Load() {
+			m.log.Printf("USB 下游接口 %s 没有地址，尝试重新连接", br.APInterface)
+			_, _ = m.Run(ctx, 30*time.Second, "nmcli", "device", "connect", br.APInterface)
+		}
 	}
 	if br.UpstreamIface == "" {
 		return
 	}
 	if m.ifaceIPv4(ctx, br.UpstreamIface) != "" {
-		m.bridgeMu.Lock()
-		m.bridge.UpstreamDownSince = time.Time{}
-		m.bridgeMu.Unlock()
+		m.mutBridge(func(b *bridgeRuntime) { b.UpstreamDownSince = time.Time{} })
+		return
+	}
+	if m.bridgeOp.Load() {
 		return
 	}
 
 	now := time.Now()
-	m.bridgeMu.Lock()
-	if m.bridge.UpstreamDownSince.IsZero() {
-		m.bridge.UpstreamDownSince = now
-	}
-	downFor := now.Sub(m.bridge.UpstreamDownSince)
-	m.bridgeMu.Unlock()
+	var downFor time.Duration
+	m.mutBridge(func(b *bridgeRuntime) {
+		if b.UpstreamDownSince.IsZero() {
+			b.UpstreamDownSince = now
+		}
+		downFor = now.Sub(b.UpstreamDownSince)
+	})
 
 	// Keep the relay up and keep retrying the upstream connection however long
 	// it has been down; only the operator or cellular data may stop the bridge.
@@ -1242,7 +1332,9 @@ func (m *Manager) ProbePortal(ctx context.Context) PortalProbe {
 	if !m.BridgeActive() || (cfg.Wifi.Bridge.Mode != "" && cfg.Wifi.Bridge.Mode != "usb") {
 		return PortalProbe{Error: "请先启用 WiFi 共享"}
 	}
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	// The dialer carries the transparent-proxy mark so the probe talks to the
+	// real upstream instead of being redirected into the VPN tunnel.
+	dialer := &net.Dialer{Timeout: 5 * time.Second, Control: controlMark}
 	client := &http.Client{
 		Timeout: 8 * time.Second,
 		Transport: &http.Transport{
@@ -1274,8 +1366,13 @@ func (m *Manager) ProbePortal(ctx context.Context) PortalProbe {
 			return res
 		}
 		if loc, err := resp.Location(); err == nil && loc.String() != "" {
-			res.PortalURL = loc.String()
-			return res
+			// The upstream network is untrusted; only surface http(s) targets
+			// as a portal URL. Anything else (e.g. javascript:) must never
+			// reach the page as a clickable link.
+			if loc.Scheme == "http" || loc.Scheme == "https" {
+				res.PortalURL = loc.String()
+				return res
+			}
 		}
 		// Apple's hotspot probe returns "Success" in the body when online.
 		if resp.StatusCode == http.StatusOK && strings.Contains(strings.ToLower(string(body)), "success") {
